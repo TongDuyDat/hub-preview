@@ -114,6 +114,10 @@ export class HubServer {
           return this.send(res, 200, await this.routePropose(await this.body(req)));
         case "POST /changes/observe":
           return this.send(res, 200, await this.routeObserve(await this.body(req)));
+        case "POST /changes/capture":
+          return this.send(res, 200, this.routeCapture(await this.body(req)));
+        case "POST /changes/submit":
+          return this.send(res, 200, await this.routeSubmit(await this.body(req)));
         case "GET /changes/list":
           return this.send(res, 200, { files: this.store.listChanges(this.canonicalWorkspace(this.param(url, "workspace")) ?? this.param(url, "workspace")) });
         case "GET /review/events": {
@@ -173,6 +177,20 @@ export class HubServer {
     const cs = this.store.propose(workspace, relPath, content, { delete: del });
     this.events.onChanged?.(workspace, cs.path, cs.id);
     return { changeId: cs.id, path: cs.path, hunks: cs.hunks, applied: cs.applied, note: "written to disk, awaiting review; reject restores the baseline" };
+  }
+
+  private routeCapture(body: Record<string, unknown>) {
+    const workspace = this.canonicalWorkspace(this.requireString(body, "workspace"))!;
+    const relPath = this.requireString(body, "path");
+    const captured = this.store.capturePendingBaseline(workspace, relPath);
+    return { captured };
+  }
+
+  private async routeSubmit(body: Record<string, unknown>) {
+    const workspace = this.canonicalWorkspace(this.requireString(body, "workspace"))!;
+    const sets = await this.store.submitReview(workspace);
+    for (const cs of sets) this.events.onChanged?.(workspace, cs.path, cs.id);
+    return { files: sets.map((cs) => ({ path: cs.path, changeId: cs.id, hunks: cs.hunks.length })) };
   }
 
   private async routeObserve(body: Record<string, unknown>) {

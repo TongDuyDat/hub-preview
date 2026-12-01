@@ -32,7 +32,7 @@ import {
   isEncodedBaseline,
   isBinaryBuffer,
 } from "./file-snapshot";
-import { JsonBackend, SqliteBackend, type CheckpointRecord, type StoreBackend } from "./store-backend";
+import { JsonBackend, SqliteBackend, workspaceKey, type CheckpointRecord, type StoreBackend } from "./store-backend";
 import { openDatabase } from "./sqlite";
 import { readGitBaseline, readGitBaselineBytes } from "./git-baseline";
 
@@ -133,6 +133,94 @@ const DEFAULT_MAX_FILE_SIZE = 2 * 1024 * 1024;
 
 function changeIdFor(workspace: string, relPath: string): string {
   return createHash("sha256").update(`${workspace}\u0000${relPath}`).digest("hex").slice(0, 16);
+}
+
+export interface PendingBaselineMeta {
+  path: string;
+  exists: boolean;
+}
+
+function pendingBaselinesDir(baseDir: string, workspace: string): string {
+  return path.join(baseDir, "workspaces", workspaceKey(workspace), "pending-baselines");
+}
+
+/**
+ * Copy-on-Write capture for a file about to be edited by an agent's native tool.
+ * Operates directly on the filesystem without opening SQLite or requiring git:
+ * - First touch: copies the original file once (or writes a tiny `{ exists: false }` marker).
+ * - Subsequent touches: single `existsSync` check, 0 bytes written.
+ */
+export function capturePendingBaseline(
+  baseDir: string,
+  workspace: string,
+  relPath: string,
+  opts: { maxFileSize?: number; excludeRes?: RegExp[] } = {},
+): boolean {
+  const abs = resolveInside(workspace, relPath);
+  if (!abs) {
+    return false;
+  }
+  const rel = toPosix(path.relative(workspace, abs));
+  if (opts.excludeRes?.some((re) => re.test(rel))) {
+    return false;
+  }
+  const id = changeIdFor(workspace, rel);
+  const dir = pendingBaselinesDir(baseDir, workspace);
+  const metaPath = path.join(dir, `${id}.meta.json`);
+  if (fs.existsSync(metaPath)) {
+    return false;
+  }
+  let stat: fs.Stats | undefined;
+  try {
+    stat = fs.statSync(abs);
+  } catch {
+    stat = undefined;
+  }
+  if (stat && !stat.isFile()) {
+    return false;
+  }
+  const maxFileSize = opts.maxFileSize ?? DEFAULT_MAX_FILE_SIZE;
+  if (stat && stat.size > maxFileSize) {
+    return false;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  const basePath = path.join(dir, `${id}.base`);
+  if (stat) {
+    try {
+      fs.copyFileSync(abs, basePath, fs.constants.COPYFILE_EXCL);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        throw err;
+      }
+    }
+  }
+  const meta: PendingBaselineMeta = { path: rel, exists: Boolean(stat) };
+  try {
+    fs.writeFileSync(metaPath, JSON.stringify(meta), { encoding: "utf8", flag: "wx" });
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      return false;
+    }
+    throw err;
+  }
+}
+
+function deletePendingBaseline(baseDir: string, workspace: string, id: string): void {
+  const dir = pendingBaselinesDir(baseDir, workspace);
+  deleteFileSafe(path.join(dir, `${id}.meta.json`));
+  deleteFileSafe(path.join(dir, `${id}.base`));
+}
+
+function clearPendingBaselines(baseDir: string, workspace: string): void {
+  const dir = pendingBaselinesDir(baseDir, workspace);
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      deleteFileSafe(path.join(dir, name));
+    }
+  } catch {
+    // none
+  }
 }
 
 /**
@@ -341,6 +429,7 @@ export class ChangeStore {
 
   clearChanges(workspace: string): void {
     this.backend.clearChanges(workspace);
+    clearPendingBaselines(this.baseDir, workspace);
   }
 
   pruneResolved(maxAgeMs = 5 * 60_000): void {
@@ -628,16 +717,19 @@ export class ChangeStore {
       createdAt: existing?.createdAt ?? Date.now(),
       updatedAt: Date.now(),
     };
-    // Keep watcher baselines aligned with this review's original, never an older Git/checkpoint value.
-    if (!existing) {
+    // Keep watcher baselines aligned with this review's original. MCP-only stores never run the
+    // watcher, so the checkpoint is dead data there: rewriting it (up to maxFiles entries) on every
+    // proposal is pure write amplification.
+    if (!existing && !this.mcpOnly) {
       const cp = this.readCheckpoint(workspace) ?? { workspace, setAt: Date.now(), files: {} };
       if (base.exists) cp.files[rel] = (binary ? "bin:" : "") + this.putBaseline(workspace, base.content);
       else delete cp.files[rel];
       this.writeCheckpoint(workspace, cp);
     }
-    // Save the original before touching disk, including for new files and deletions.
-    this.writeChange(cs);
+    // One write, before touching disk: the baseline is durable first, and the disk frame is
+    // fully determined by hunks, so a crash before the apply leaves a consistent record.
     const applied = { ...cs, applied: true };
+    this.writeChange(applied);
     const resolved = binary ? "" : joinContent(
       resolveLines(splitContent(cs.baseline).lines, cs.hunks, "proposed"),
       this.resolvedMeta(applied, "accepted"),
@@ -649,8 +741,102 @@ export class ChangeStore {
       else this.removeChange(cs);
       throw error;
     }
-    this.writeChange(applied);
     return applied;
+  }
+
+  /**
+   * Copy-on-Write baseline capture before an agent edits `relPath` with its native tools.
+   * Writes once on first touch and is a 0-byte no-op on subsequent edits to the same file.
+   */
+  capturePendingBaseline(workspace: string, relPath: string): boolean {
+    return capturePendingBaseline(this.baseDir, workspace, relPath, {
+      maxFileSize: this.maxFileSize,
+      excludeRes: this.excludeRes,
+    });
+  }
+
+  /**
+   * End-of-turn review: diffs every file captured via Copy-on-Write (`capturePendingBaseline`)
+   * against its current on-disk content and writes one `ChangeSet` per modified file.
+   * Works with or without git, ignores untouched uncommitted edits, and cleans up baselines
+   * as soon as a file is accepted, rejected, or reverted to its pre-edit state.
+   */
+  async submitReview(workspace: string): Promise<ChangeSet[]> {
+    const dir = pendingBaselinesDir(this.baseDir, workspace);
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir).filter((n) => n.endsWith(".meta.json")).sort();
+    } catch {
+      return [];
+    }
+    const out: ChangeSet[] = [];
+    for (const metaFile of entries) {
+      const id = metaFile.slice(0, -".meta.json".length);
+      let metaRec: PendingBaselineMeta;
+      try {
+        metaRec = JSON.parse(fs.readFileSync(path.join(dir, metaFile), "utf8")) as PendingBaselineMeta;
+      } catch {
+        continue;
+      }
+      if (!metaRec || typeof metaRec.path !== "string") {
+        continue;
+      }
+      const rel = toPosix(metaRec.path);
+      const abs = resolveInside(workspace, rel);
+      if (!abs || this.isExcluded(rel)) {
+        continue;
+      }
+      const read = readFileSafe(abs);
+      if (read.binary || Buffer.byteLength(read.content) > this.maxFileSize) {
+        continue;
+      }
+      const existing = this.findChangeByPath(workspace, rel);
+      if (existing?.binary) {
+        continue;
+      }
+      let base: { content: string; exists: boolean };
+      if (existing) {
+        base = { content: existing.baseline, exists: existing.baselineExists };
+      } else if (metaRec.exists) {
+        const baseRead = readFileSafe(path.join(dir, `${id}.base`));
+        if (!baseRead.exists || baseRead.binary || Buffer.byteLength(baseRead.content) > this.maxFileSize) {
+          continue;
+        }
+        base = { content: baseRead.content, exists: true };
+      } else {
+        base = { content: "", exists: false };
+      }
+      const hunks = computeHunks(splitContent(base.content).lines, splitContent(read.content).lines);
+      if (hunks.length === 0 && base.exists === read.exists) {
+        if (existing) this.removeChange(existing);
+        deletePendingBaseline(this.baseDir, workspace, id);
+        continue;
+      }
+      const meta = splitContent(read.exists ? read.content : base.content);
+      const cs: ChangeSet = {
+        id: existing?.id ?? changeIdFor(workspace, rel),
+        workspace,
+        path: rel,
+        absPath: abs,
+        origin: "mcp",
+        applied: true,
+        eol: meta.eol,
+        bom: meta.bom,
+        finalNewline: meta.finalNewline,
+        binary: false,
+        baseline: base.content,
+        proposed: read.content,
+        baselineExists: base.exists,
+        proposedExists: read.exists,
+        hunks: existing ? rebaseDecisions(existing.hunks, hunks) : hunks,
+        status: "pending",
+        createdAt: existing?.createdAt ?? Date.now(),
+        updatedAt: Date.now(),
+      };
+      this.writeChange(cs);
+      out.push(cs);
+    }
+    return out;
   }
 
   /**
@@ -833,6 +1019,7 @@ export class ChangeStore {
 
     if (fullyDecided) {
       this.advanceBaseline(cs, resolved, decision);
+      deletePendingBaseline(this.baseDir, cs.workspace, cs.id);
       cs.status = "resolved";
       cs.updatedAt = Date.now();
       // Keep the resolved set on disk (instead of deleting it) so an open review tab can
@@ -840,12 +1027,12 @@ export class ChangeStore {
       // accept. Deleting it immediately made the tab go blank the instant the last hunk
       // was decided. `listChanges` hides resolved sets from the tree and status bar, and
       // `pruneResolved` removes them once they are stale.
-      this.writeChange(cs);
+      this.backend.updateDecision(cs);
       return { changeId: cs.id, status: "resolved", resolved: true, remaining: 0, hunks: cs.hunks };
     }
 
     cs.status = "applied";
-    this.writeChange(cs);
+    this.backend.updateDecision(cs);
     return { changeId: cs.id, status: cs.status, resolved: false, remaining: pending, hunks: cs.hunks };
   }
 
@@ -943,6 +1130,10 @@ export class ChangeStore {
    * nothing (so the entry is dropped).
    */
   private advanceBaseline(cs: ChangeSet, resolved: string, decision: "accepted" | "rejected"): void {
+    // No watcher in MCP-only mode, so nothing reads the checkpoint: skip the rewrite + blob.
+    if (this.mcpOnly) {
+      return;
+    }
     const cp = this.readCheckpoint(cs.workspace);
     if (!cp) {
       return;

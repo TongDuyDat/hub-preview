@@ -435,6 +435,25 @@ registerTool(
 );
 
 registerTool(
+  "submit_review",
+  {
+    title: "Submit review",
+    description:
+      "Call once when you have finished editing with your own tools: Hub diffs every file captured via Copy-on-Write against its current on-disk content and opens one review. Works with or without git. Accept keeps the code; reject restores the pre-edit baseline for the selected hunks.",
+    inputSchema: {
+      workspace: z.string().optional().describe("Absolute project path. Defaults to the session's workspace."),
+    },
+  },
+  async (args) => {
+    const workspace = (args as { workspace?: string }).workspace ?? (await resolveWorkspace());
+    const result = await callHub<{ files: Array<{ path: string; changeId: string; hunks: number }> }>("/changes/submit", {
+      method: "POST", body: { workspace },
+    });
+    return ok({ status: "staged_for_review", workspace, ...result });
+  },
+);
+
+registerTool(
   "propose_edit",
   {
     title: "Propose edit",

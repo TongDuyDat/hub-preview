@@ -842,26 +842,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       void vscode.window.showInformationMessage(msg, { modal: true });
     }),
 
-    vscode.workspace.onDidChangeWorkspaceFolders(() => {
-      void (async () => {
-        for (const ws of workspaceFolders()) {
-          try {
-            await hub.store.ensureCheckpoint(ws, {
-              maxFileSize: config.maxFileSize,
-              excludeGlobs: config.excludeGlobs,
-              includeExtensions: DEFAULT_INCLUDE_EXTENSIONS,
-              maxFiles: config.maxSnapshotFiles,
-              maxScanned: 50_000,
-              maxDurationMs: 15_000,
-            });
-          } catch (err) {
-            logger.warn(`checkpoint for ${ws} failed: ${String(err)}`);
-          }
-        }
-        refreshUi();
-      })();
-    }),
-
     // Only the host owns the hub and its registry entry. A client must not stop the
     // shared hub or clear hub.json, or the still-running host would become unreachable.
     // `isHost` is decided by the background election, so check it at dispose time.

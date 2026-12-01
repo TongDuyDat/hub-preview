@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.7
+
+- Add git-independent Copy-on-Write baseline capture (`capturePendingBaseline` / `POST /changes/capture`) and end-of-turn `submit_review` (`POST /changes/submit`) with automatic cleanup on resolve.
+- Reduce disk write amplification in `mcpOnly` mode: skip checkpoint rewrites, single-write `propose`, SQLite `synchronous=NORMAL`, and lightweight `UPDATE`-only hunk decisions on Accept/Reject.
+
 ## 0.3.6
 
 - Share the latest MCP workflow across server initialization, copied project rules and managed Claude instructions.

@@ -2,7 +2,7 @@
   "name": "review-hub-vscode",
   "displayName": "Review Hub",
   "description": "Review AI code changes inline with per-block Accept/Reject and bundled MCP setup for coding agents.",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "publisher": "DuyDatTong",
   "license": "MIT",
   "preview": true,

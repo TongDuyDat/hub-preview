@@ -32,6 +32,8 @@ export interface StoreBackend {
   knownWorkspaces(): string[];
 
   writeChange(cs: ChangeSet): void;
+  /** Persist only status/updatedAt and hunk decisions, avoiding rewriting baseline/proposed blobs. */
+  updateDecision(cs: ChangeSet): void;
   getChange(workspace: string, id: string): ChangeSet | undefined;
   listChangeSets(workspace: string): ChangeSet[];
   findById(id: string): ChangeSet | undefined;
@@ -180,6 +182,10 @@ export class JsonBackend implements StoreBackend {
     fs.mkdirSync(this.changesDir(cs.workspace), { recursive: true });
     writeFileAtomic(this.changePath(cs.workspace, cs.id), `${JSON.stringify(cs, null, 2)}\n`);
     this.invalidate(cs.workspace);
+  }
+
+  updateDecision(cs: ChangeSet): void {
+    this.writeChange(cs);
   }
 
   getChange(workspace: string, id: string): ChangeSet | undefined {
@@ -547,6 +553,25 @@ export class SqliteBackend implements StoreBackend {
           h.decision,
         );
       });
+    });
+  }
+
+  updateDecision(cs: ChangeSet): void {
+    this.driver.transaction(() => {
+      this.driver.run(
+        "UPDATE changes SET status = ?, updated_at = ? WHERE id = ?",
+        cs.status,
+        cs.updatedAt,
+        cs.id,
+      );
+      for (const h of cs.hunks) {
+        this.driver.run(
+          "UPDATE hunks SET decision = ? WHERE change_id = ? AND id = ?",
+          h.decision,
+          cs.id,
+          h.id,
+        );
+      }
     });
   }
 

@@ -143,6 +143,9 @@ export function openDatabase(file: string): SqlDriver | undefined {
   }
   try {
     db.exec("PRAGMA journal_mode = WAL");
+    // With WAL, NORMAL still cannot corrupt the database; it only skips an fsync per commit,
+    // which is what multiplies under many agents proposing at once.
+    db.exec("PRAGMA synchronous = NORMAL");
     db.exec("PRAGMA foreign_keys = ON");
   } catch {
     // The defaults are usable; a read-only filesystem must not stop activation.
