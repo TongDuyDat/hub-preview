@@ -211,7 +211,7 @@ interface TypedServer {
   sendLoggingMessage(params: { level: "info"; logger: string; data: unknown }): Promise<void>;
 }
 
-const server = new McpServer({ name: "review-hub", version: "0.3.0" }, { capabilities: { logging: {} }, instructions: REVIEW_HUB_WORKFLOW }) as unknown as TypedServer;
+const server = new McpServer({ name: "review-hub", version: "0.3.7" }, { capabilities: { logging: {} }, instructions: REVIEW_HUB_WORKFLOW }) as unknown as TypedServer;
 
 function ok(data: unknown): ToolResult {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
@@ -431,6 +431,28 @@ registerTool(
     }
     const errors = results.filter(result => result.status === "error").length;
     return ok({ status: errors ? (errors === results.length ? "error" : "partial_success") : "staged_for_review", results });
+  },
+);
+
+registerTool(
+  "capture_baseline",
+  {
+    title: "Capture baseline (Copy-on-Write)",
+    description:
+      "Call once before editing a file with native tools when not using a PreToolUse hook. Captures the file's pre-edit content once (subsequent calls are a 0-byte no-op) so submit_review can diff it at the end of the turn without git.",
+    inputSchema: {
+      path: z.string().describe("Workspace-relative or absolute path to the file about to be edited."),
+      workspace: z.string().optional().describe("Absolute project path. Defaults to the resolved workspace for path."),
+    },
+  },
+  async (args) => {
+    const { path, workspace: explicit } = args as { path: string; workspace?: string };
+    const workspace = explicit ?? (await resolveWorkspace(path));
+    const result = await callHub<{ captured: boolean }>("/changes/capture", {
+      method: "POST",
+      body: { workspace, path },
+    });
+    return ok({ workspace, path, captured: result.captured });
   },
 );
 

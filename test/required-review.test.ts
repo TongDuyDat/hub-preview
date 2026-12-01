@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { parse } from "jsonc-parser/lib/esm/main.js";
 import { reviewToolAllowed, ompReviewHook, claudeReviewHook } from "../vscode/src/agents/review-policy";
+import { ChangeStore } from "../core/src/change-store";
 import { configureClaudeReviewHook, installRequiredReview, quoteHookArgument } from "../vscode/src/agents/required-review";
 import { registerDetectedAgents } from "../vscode/src/agents/mcp-registration";
 
@@ -18,7 +19,7 @@ for (const client of ["claude", "omp"] as const) {
   });
   test(client + " required review allows proposals, rejects user review actions and prefix tricks", () => {
     const prefix = client === "omp" ? "mcp__review_hub_" : "mcp__review_hub__";
-    for (const action of ["propose_changes", "propose_edit", "propose_write", "propose_delete", "read_file", "list_changes", "get_change"]) assert.equal(reviewToolAllowed(client, prefix + action, {}), true);
+    for (const action of ["propose_changes", "propose_edit", "propose_write", "propose_delete", "capture_baseline", "submit_review", "read_file", "list_changes", "get_change"]) assert.equal(reviewToolAllowed(client, prefix + action, {}), true);
     for (const action of ["accept", "reject", "set_checkpoint", "clear_checkpoint", "propose_write_extra", "propose_edit/../../bash"]) assert.equal(reviewToolAllowed(client, prefix + action, {}), false);
   });
 }
@@ -106,4 +107,36 @@ test("registration reports unsupported enforcement separately from successful MC
   const results = await registerDetectedAgents({ homeDir, env: { PATH: "" }, platform: "linux", globalStorageDir: path.join(homeDir, "storage"), installedExtensions: [] }, () => true, { requireReview: () => true });
   assert.equal(results[0].status, "registered");
   assert.equal(results[0].requiredReview?.status, "unsupported");
+});
+
+test("generated Claude hook captures Copy-on-Write baseline for in-workspace Edit/Write and blocks escapes", async () => {
+  const ws = await fs.mkdtemp(path.join(os.tmpdir(), "rh-hook-ws-"));
+  const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "rh-hook-hub-"));
+  await fs.writeFile(path.join(ws, "app.ts"), "const x = 1;\n");
+
+  const runHook = (tool_name: string, tool_input: Record<string, unknown>) =>
+    spawnSync(process.execPath, ["-e", claudeReviewHook()], {
+      input: JSON.stringify({ hook_event_name: "PreToolUse", cwd: ws, tool_name, tool_input }),
+      env: { ...process.env, REVIEW_HUB_DIR: baseDir },
+    });
+
+  // In-workspace Edit is allowed after capturing baseline; out-of-workspace Write is blocked.
+  assert.equal(runHook("Edit", { file_path: path.join(ws, "app.ts") }).status, 0);
+  assert.equal(runHook("Write", { file_path: "/tmp/outside-workspace.ts" }).status, 2);
+  assert.equal(runHook("Write", { file_path: path.join(ws, ".git", "config") }).status, 2);
+
+  // Agent edits the file natively, then calls submit_review -> ChangeStore diffs against captured baseline.
+  await fs.writeFile(path.join(ws, "app.ts"), "const x = 2;\n");
+  const store = new ChangeStore({ baseDir, mcpOnly: true });
+  try {
+    const sets = await store.submitReview(ws);
+    assert.equal(sets.length, 1);
+    assert.equal(sets[0].path, "app.ts");
+    assert.equal(sets[0].baseline, "const x = 1;\n");
+    assert.equal(sets[0].proposed, "const x = 2;\n");
+    store.reject(sets[0].id);
+    assert.equal(await fs.readFile(path.join(ws, "app.ts"), "utf8"), "const x = 1;\n");
+  } finally {
+    store.dispose();
+  }
 });

@@ -21,6 +21,8 @@ test("auto-adding Claude installs both the MCP connection and user-level editing
   assert.equal(first.instructions?.path, file);
   const text = await fs.readFile(file, "utf8");
   assert.match(text, /When the review-hub MCP server is available/);
+  assert.match(text, /capture_baseline/);
+  assert.match(text, /submit_review/);
   assert.match(text, /propose_edit/);
   assert.match(text, /staged_for_review/);
   assert.match(text, /Do not call Accept, Reject or checkpoint/);
