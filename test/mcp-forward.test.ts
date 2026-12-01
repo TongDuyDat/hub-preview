@@ -71,33 +71,45 @@ async function init(conn: ReturnType<typeof spawnMcp>) {
   assert.equal(response.error, undefined);
   const result = response.result as { instructions?: string };
   assert.equal(typeof result.instructions, "string", "MCP clients receive workflow instructions at initialization");
-  for (const guidance of ["propose_changes", "delete:true", "get_review_updates", "review_decisions_changed", "fully reread", "Require Review", "Auto Open Diff"]) {
+  for (const guidance of ["capture_baseline", "submit_review", "get_review_updates", "review_decisions_changed", "fully reread", "Require Review", "Auto Open Diff"]) {
     assert.ok(result.instructions!.includes(guidance), `Missing MCP guidance: ${guidance}`);
   }
   conn.notify("notifications/initialized");
 }
 
-test("MCP server forwards propose_edit to a live hub", async () => {
+test("MCP server forwards capture_baseline and submit_review to a live hub and does not expose propose_*", async () => {
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "rh-mcp-"));
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "rh-mcp-ws-"));
   fs.writeFileSync(path.join(workspace, "a.txt"), "hello world\n");
   const hub = new HubServer({ baseDir, token: "tok", excludeGlobs: [] });
   const addr = await hub.start(0);
-  await hub.store.setCheckpoint(workspace, { maxFileSize: 1e9, excludeGlobs: [] });
 
   const conn = spawnMcp({ REVIEW_HUB_URL: addr.url, REVIEW_HUB_TOKEN: "tok", REVIEW_HUB_WORKSPACE: workspace });
   try {
     await init(conn);
-    const res = await conn.call("tools/call", {
-      name: "propose_edit",
-      arguments: { path: "a.txt", old_string: "world", new_string: "there" },
+    const list = await conn.call("tools/list", {});
+    const toolNames = ((list.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
+    for (const removed of ["propose_changes", "propose_edit", "propose_write", "propose_delete"]) {
+      assert.equal(toolNames.includes(removed), false, `${removed} must not be exposed`);
+    }
+    const capRes = await conn.call("tools/call", {
+      name: "capture_baseline",
+      arguments: { path: "a.txt" },
     });
-    const text = (res.result as { content: { text: string }[] }).content[0].text;
-    const payload = JSON.parse(text);
-    assert.ok(payload.changeId);
-    assert.equal(payload.hunks, 1);
+    const capPayload = JSON.parse((capRes.result as { content: { text: string }[] }).content[0].text);
+    assert.equal(capPayload.captured, true);
+
+    fs.writeFileSync(path.join(workspace, "a.txt"), "hello there\n");
+
+    const subRes = await conn.call("tools/call", {
+      name: "submit_review",
+      arguments: {},
+    });
+    const payload = JSON.parse((subRes.result as { content: { text: string }[] }).content[0].text);
     assert.equal(payload.status, "staged_for_review");
-    assert.equal(payload.applied, true);
+    assert.equal(payload.files.length, 1);
+    assert.ok(payload.files[0].changeId);
+    assert.equal(payload.files[0].hunks, 1);
     assert.equal(fs.readFileSync(path.join(workspace, "a.txt"), "utf8"), "hello there\n");
   } finally {
     conn.proc.kill();
@@ -115,98 +127,6 @@ test("MCP server fails fast with a clear error when the hub is down", async () =
     assert.match(result.content[0].text, /Review Hub|not running|hub/i);
   } finally {
     conn.proc.kill();
-  }
-});
-
-test("propose_changes composes staged edits, creates/deletes files and reports per-file failures", async () => {
-  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "rh-batch-"));
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "rh-batch-ws-"));
-  fs.writeFileSync(path.join(workspace, "a.txt"), "hello\r\nworld\r\n");
-  fs.writeFileSync(path.join(workspace, "remove.txt"), "remove me\n");
-  const hub = new HubServer({ baseDir, token: "tok", excludeGlobs: [] });
-  const addr = await hub.start(0);
-  const conn = spawnMcp({ REVIEW_HUB_URL: addr.url, REVIEW_HUB_TOKEN: "tok", REVIEW_HUB_WORKSPACE: workspace });
-  const call = async (name: string, args: unknown) => {
-    const response = await conn.call("tools/call", { name, arguments: args });
-    const result = response.result as { content: Array<{ text: string }>; isError?: boolean };
-    return { result, payload: JSON.parse(result.content[0].text) };
-  };
-  try {
-    await init(conn);
-    const { payload: batch } = await call("propose_changes", { changes: [
-      { path: ".\\a.txt", edits: [
-        { old_string: "hello\nworld", new_string: "hi\nworld" },
-        { old_string: "world", new_string: "there" },
-      ] },
-      { path: "new.txt", content: "created\n" },
-      { path: "remove.txt", delete: true },
-      { path: "a.txt", content: "duplicate must not overwrite" },
-      { path: "../outside.txt", content: "must not escape" },
-      { path: "missing.txt", edits: [{ old_string: "absent", new_string: "x" }] },
-    ] });
-    assert.equal(batch.status, "partial_success");
-    assert.deepEqual(batch.results.map((r: any) => r.status), [
-      "staged_for_review", "staged_for_review", "staged_for_review", "error", "error", "error",
-    ]);
-    assert.equal(batch.results[0].path, "a.txt");
-    assert.match(batch.results[0].context.excerpts[0].content, /hi\nthere/);
-    assert.match(batch.results[3].message, /Duplicate/);
-    assert.equal(batch.results[0].applied, true);
-    assert.equal(fs.readFileSync(path.join(workspace, "a.txt"), "utf8"), "hi\r\nthere\r\n");
-    assert.equal(fs.readFileSync(path.join(workspace, "new.txt"), "utf8"), "created\n");
-    assert.equal(fs.existsSync(path.join(workspace, "remove.txt")), false);
-    assert.equal((await call("read_file", { path: "a.txt" })).payload.content, "hi\nthere\n");
-
-    // Failed second edit must not stage the successful first edit for this file.
-    const { payload: failed } = await call("propose_changes", { changes: [
-      { path: "a.txt", edits: [
-        { old_string: "hi", new_string: "bad partial" },
-        { old_string: "missing", new_string: "x" },
-      ] },
-    ] });
-    assert.equal(failed.status, "error");
-    assert.equal(failed.results[0].failed_edit, 1);
-    assert.equal(failed.results[0].code, "match_not_found");
-    assert.match(failed.results[0].context.excerpts[0].content, /hi\nthere/);
-    assert.equal((await call("read_file", { path: "a.txt" })).payload.content, "hi\nthere\n");
-
-    const { payload: followup } = await call("propose_changes", { include_context: false, changes: [
-      { path: "a.txt", edits: [{ old_string: "there", new_string: "again" }] },
-      { path: "new.txt", content: "created\n" },
-    ] });
-    assert.equal(followup.status, "staged_for_review");
-    assert.equal(followup.results[0].context, undefined);
-    assert.equal(followup.results[1].status, "unchanged");
-    assert.equal((await call("read_file", { path: "a.txt" })).payload.content, "hi\nagain\n");
-  } finally {
-    conn.proc.kill();
-    await hub.stop();
-  }
-});
-
-test("propose_changes rejects invalid operations before staging any file", async () => {
-  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "rh-batch-invalid-"));
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "rh-batch-invalid-ws-"));
-  const hub = new HubServer({ baseDir, token: "tok", excludeGlobs: [] });
-  const addr = await hub.start(0);
-  const conn = spawnMcp({ REVIEW_HUB_URL: addr.url, REVIEW_HUB_TOKEN: "tok", REVIEW_HUB_WORKSPACE: workspace });
-  try {
-    await init(conn);
-    for (const change of [
-      { path: "a.txt" },
-      { path: "a.txt", content: "x", delete: true },
-      { path: "a.txt", edits: [] },
-      { path: "a.txt", edits: [{ old_string: "", new_string: "x" }] },
-    ]) {
-      const response = await conn.call("tools/call", { name: "propose_changes", arguments: { changes: [
-        { path: "valid.txt", content: "must not stage" }, change,
-      ] } });
-      assert.equal((response.result as { isError?: boolean }).isError, true);
-      assert.equal(hub.store.findChangeByPath(workspace, "valid.txt"), undefined);
-    }
-  } finally {
-    conn.proc.kill();
-    await hub.stop();
   }
 });
 
@@ -276,38 +196,6 @@ test("an absolute path routes by containment", async () => {
   }
 });
 
-test("propose_edit adapts CRLF/LF line endings gracefully", async () => {
-  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "rh-mcp-eol-"));
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "rh-mcp-ws-eol-"));
-  fs.writeFileSync(path.join(workspace, "crlf.txt"), "line 1\r\nline 2\r\nline 3\r\n");
-  const hub = new HubServer({ baseDir, token: "tok", excludeGlobs: [] });
-  const addr = await hub.start(0);
-  await hub.store.setCheckpoint(workspace, { maxFileSize: 1e9, excludeGlobs: [] });
-
-  const conn = spawnMcp({ REVIEW_HUB_URL: addr.url, REVIEW_HUB_TOKEN: "tok", REVIEW_HUB_WORKSPACE: workspace });
-  try {
-    await init(conn);
-    const res = await conn.call("tools/call", {
-      name: "propose_edit",
-      arguments: { path: "crlf.txt", old_string: "line 2\n", new_string: "line 2 modified\n" },
-    });
-    const text = (res.result as { content: { text: string }[] }).content[0].text;
-    const payload = JSON.parse(text);
-    assert.equal(payload.status, "staged_for_review");
-    assert.equal(payload.hunks, 1);
-
-    const readRes = await conn.call("tools/call", {
-      name: "read_file",
-      arguments: { path: "crlf.txt" },
-    });
-    const readPayload = JSON.parse((readRes.result as { content: { text: string }[] }).content[0].text);
-    assert.match(readPayload.content, /line 2 modified/);
-  } finally {
-    conn.proc.kill();
-    await hub.stop();
-  }
-});
-
 test("read_file supports start_line, end_line, and line_numbers", async () => {
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "rh-mcp-read-"));
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "rh-mcp-ws-read-"));
@@ -347,8 +235,13 @@ test("get_change returns detailed hunks and unified diff", async () => {
   try {
     await init(conn);
     await conn.call("tools/call", {
-      name: "propose_edit",
-      arguments: { path: "code.ts", old_string: "const x = 1;\n", new_string: "const x = 100;\n" },
+      name: "capture_baseline",
+      arguments: { path: "code.ts" },
+    });
+    fs.writeFileSync(path.join(workspace, "code.ts"), "const x = 100;\nconst y = 2;\n");
+    await conn.call("tools/call", {
+      name: "submit_review",
+      arguments: {},
     });
     const res = await conn.call("tools/call", {
       name: "get_change",
@@ -433,8 +326,10 @@ test("review decisions reach MCP logs and tool responses; stale edits require fu
   };
   try {
     await init(conn);
-    const { payload } = await invoke("propose_write", { path: "a.ts", content: initial.replace("line 2\n", "first changed\n").replace("line 24\n", "last changed\n") });
-    const cs = hub.store.findById(payload.changeId)!;
+    await invoke("capture_baseline", { path: "a.ts" });
+    fs.writeFileSync(path.join(workspace, "a.ts"), initial.replace("line 2\n", "first changed\n").replace("line 24\n", "last changed\n"));
+    const { payload } = await invoke("submit_review", {});
+    const cs = hub.store.findById(payload.files[0].changeId)!;
     assert.equal(cs.hunks.length, 2);
     hub.store.accept(cs.id, [cs.hunks[0].id]);
     hub.store.reject(cs.id, [cs.hunks[1].id]);
@@ -444,15 +339,15 @@ test("review decisions reach MCP logs and tool responses; stale edits require fu
     assert.ok(notification, "MCP advisory notification received without a model prompt");
     const log = notification.params as { data: { type: string; events: unknown[] } };
     assert.equal(log.data.type, "review_decisions"); assert.equal(log.data.events.length, 2);
-    const blocked = await invoke("propose_edit", { path: "a.ts", old_string: "line 24", new_string: "retry rejected" });
+    const blocked = await invoke("capture_baseline", { path: "a.ts" });
     assert.equal(blocked.result.isError, true); assert.equal(blocked.payload.code, "review_decisions_changed");
     assert.equal(blocked.payload.review_updates[0].events.length, 2, "logs did not consume feedback");
     assert.match(fs.readFileSync(path.join(workspace, "a.ts"), "utf8"), /line 24/);
     await invoke("read_file", { path: "a.ts", start_line: 1, end_line: 2 });
-    assert.equal((await invoke("propose_edit", { path: "a.ts", old_string: "line 24", new_string: "retry rejected" })).payload.code, "review_decisions_changed");
+    assert.equal((await invoke("capture_baseline", { path: "a.ts" })).payload.code, "review_decisions_changed");
     const read = await invoke("read_file", { path: "a.ts" });
     assert.match(read.payload.content, /first changed/); assert.match(read.payload.content, /line 24/);
-    const next = await invoke("propose_edit", { path: "a.ts", old_string: "line 10", new_string: "independent follow-up" });
+    const next = await invoke("capture_baseline", { path: "a.ts" });
     assert.equal(next.result.isError, undefined);
     const history = await invoke("get_review_updates", { workspace, limit: 1 });
     assert.equal(history.payload.events.length, 1); assert.equal(history.payload.hasMore, true);

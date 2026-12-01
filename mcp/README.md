@@ -42,10 +42,8 @@ Client prefixes vary; discover the actual tools in your agent. Claude may requir
 
 | Tool | Purpose |
 | --- | --- |
-| `propose_changes` | Batch files with exactly one of edits, content or delete per entry. |
-| `propose_edit` | Replace old_string with new_string in a file. |
-| `propose_write` | Create or replace a file. |
-| `propose_delete` | Propose deleting a file. |
+| `capture_baseline` | Capture a file's Copy-on-Write baseline once before native edits (when not using a PreToolUse hook). |
+| `submit_review` | Diff all captured files against disk once at the end of a turn and open one review (works with or without git). |
 | `read_file` | Read current file content; full rereads acknowledge review decisions. |
 | `list_changes` / `get_change` | Inspect pending files and hunks. |
 | `get_review_updates` | Read persistent human decisions, including partial reviews; paginate with the returned cursor. |
@@ -53,9 +51,7 @@ Client prefixes vary; discover the actual tools in your agent. Claude may requir
 | `accept` / `reject` | Apply review decisions; reserved for the human workflow when strict hooks are active. |
 | `set_checkpoint` / `get_checkpoint` / `clear_checkpoint` | Manage the review baseline. Strict hooks restrict agent checkpoint changes. |
 
-Proposals write to disk immediately. `staged_for_review` is success: builds/tests see the new code, Accept keeps it and Reject restores the previous code for selected hunks. Direct native writes and Git diffs are not imported.
-
-If `propose_delete` is unavailable but `propose_changes` exists, use `{ "changes": [{ "path": "file.py", "delete": true }] }`. Do not emulate deletion by writing an empty file. Missing tools do not mean the Hub is unreachable.
+With Copy-on-Write hooks or `capture_baseline`, native edits stay on disk with zero SQLite writes during the turn. Calling `submit_review` once at the end of the turn returns `staged_for_review`: Accept keeps new code and Reject restores the pre-edit baseline for selected hunks. Temporary baselines are deleted automatically once resolved.
 
 ## Review feedback
 

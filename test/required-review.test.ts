@@ -17,16 +17,16 @@ for (const client of ["claude", "omp"] as const) {
     }
     assert.equal(reviewToolAllowed(client, undefined, {}), false);
   });
-  test(client + " required review allows proposals, rejects user review actions and prefix tricks", () => {
+  test(client + " required review allows CoW/review tools, rejects user review actions and removed propose tools", () => {
     const prefix = client === "omp" ? "mcp__review_hub_" : "mcp__review_hub__";
-    for (const action of ["propose_changes", "propose_edit", "propose_write", "propose_delete", "capture_baseline", "submit_review", "read_file", "list_changes", "get_change"]) assert.equal(reviewToolAllowed(client, prefix + action, {}), true);
-    for (const action of ["accept", "reject", "set_checkpoint", "clear_checkpoint", "propose_write_extra", "propose_edit/../../bash"]) assert.equal(reviewToolAllowed(client, prefix + action, {}), false);
+    for (const action of ["capture_baseline", "submit_review", "read_file", "list_changes", "get_change"]) assert.equal(reviewToolAllowed(client, prefix + action, {}), true);
+    for (const action of ["accept", "reject", "set_checkpoint", "clear_checkpoint", "propose_edit", "propose_write", "propose_changes", "propose_delete", "submit_review_extra", "capture_baseline/../../bash"]) assert.equal(reviewToolAllowed(client, prefix + action, {}), false);
   });
 }
 
 test("OMP permits only exact approved XDEV devices, rejects normalization/bypass paths", () => {
-  assert.equal(reviewToolAllowed("omp", "write", { path: "xd://mcp__review_hub_propose_write" }), true);
-  for (const path of ["xd://mcp__review_hub_accept", "xd://bash", "xd://mcp__other_propose_write", "xd://mcp__review_hub_propose_write/../accept", "xd://mcp__review_hub_propose_write/", "./xd://mcp__review_hub_propose_write", "proc://123", "cfg://config", "file.ts", "XD://mcp__review_hub_propose_write"]) assert.equal(reviewToolAllowed("omp", "write", { path }), false, path);
+  assert.equal(reviewToolAllowed("omp", "write", { path: "xd://mcp__review_hub_submit_review" }), true);
+  for (const path of ["xd://mcp__review_hub_accept", "xd://bash", "xd://mcp__other_submit_review", "xd://mcp__review_hub_submit_review/../accept", "xd://mcp__review_hub_submit_review/", "./xd://mcp__review_hub_submit_review", "proc://123", "cfg://config", "file.ts", "XD://mcp__review_hub_submit_review"]) assert.equal(reviewToolAllowed("omp", "write", { path }), false, path);
   assert.equal(reviewToolAllowed("omp", "read", { path: "xd://" }), true);
   assert.equal(reviewToolAllowed("omp", "read", { path: "omp://tools/write.md" }), true);
   for (const path of ["mcp://unknown", "ssh://host/code", "http://localhost/action", "source.ts"]) assert.equal(reviewToolAllowed("omp", "read", { path }), false);
@@ -38,12 +38,12 @@ test("generated OMP hook blocks before execution in main and child factories", a
     let callback: any;
     factory({ on: (event: string, handler: any) => { assert.equal(event, "tool_call"); callback = handler; } });
     assert.equal(callback({ toolName: "bash", input: { command: "touch /tmp/forbidden" } }, { agent: { kind } }).block, true);
-    assert.equal(callback({ toolName: "mcp__review_hub_propose_edit", input: {} }, { agent: { kind } }), undefined);
+    assert.equal(callback({ toolName: "mcp__review_hub_submit_review", input: {} }, { agent: { kind } }), undefined);
   }
 });
 
-test("generated Claude hook protocol blocks invalid input, shell, self-accept; allows proposals", () => {
-  for (const [name, status] of [["Bash", 2], ["mcp__review_hub__accept", 2], ["mcp__review_hub__propose_edit", 0], ["Read", 0], ["ToolSearch", 0], ["ToolSearchExecute", 2], ["mcp__other__propose_delete", 2]] as const) {
+test("generated Claude hook protocol blocks invalid input, shell, self-accept; allows submit_review", () => {
+  for (const [name, status] of [["Bash", 2], ["mcp__review_hub__accept", 2], ["mcp__review_hub__submit_review", 0], ["Read", 0], ["ToolSearch", 0], ["ToolSearchExecute", 2], ["mcp__other__submit_review", 2]] as const) {
     const result = spawnSync(process.execPath, ["-e", claudeReviewHook()], { input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: name, tool_input: {} }) });
     assert.equal(result.status, status, result.stderr.toString());
   }

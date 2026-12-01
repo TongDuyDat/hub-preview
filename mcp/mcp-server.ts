@@ -17,7 +17,6 @@ import type { HubEntry } from "../core/src/registry";
 import type { ChangeSet, Hunk, ReviewUpdates } from "../core/src/types";
 import * as nodePath from "node:path";
 import { resolveInside, toPosix } from "../core/src/file-snapshot";
-import { applyFileEdits, changedContext, type FileEdit } from "./batch-changes";
 
 interface HubTarget {
   url: string;
@@ -229,7 +228,7 @@ const feedback = new ReviewFeedback((workspace, after, latest) => callHub<Review
 function registerTool(name: string, config: ToolConfig, callback: ToolCallback): void {
   server.registerTool(name, config, async args => {
     if (name === "get_review_updates") return callback(args);
-    const candidates = name === "propose_changes" ? (args.changes as Array<{ path: string }>).map(change => change.path) : [typeof args.path === "string" ? args.path : undefined];
+    const candidates = [typeof args.path === "string" ? args.path : undefined];
     const targets: Array<{ workspace: string; path?: string }> = [];
     const pages: ReviewUpdates[] = [];
     const checked = new Set<string>();
@@ -245,7 +244,7 @@ function registerTool(name: string, config: ToolConfig, callback: ToolCallback):
         if (page.events.length || page.reset) pages.push(page);
       } catch { /* Older Hub compatibility: explicit get_review_updates reports unavailable. */ }
     }
-    if (name.startsWith("propose_")) {
+    if (name === "capture_baseline") {
       for (const target of targets) {
         if (target.path && await feedback.requiresRead(target.workspace, target.path).catch(() => false)) {
           return { ...ok({ code: "review_decisions_changed", path: target.path, review_updates: pages, instruction: REVIEW_FEEDBACK_INSTRUCTION }), isError: true };
@@ -284,64 +283,6 @@ registerTool("get_review_updates", {
   } catch (error) { return fail("Review decision feedback unavailable. Install/reconnect the latest Review Hub and inspect get_change. " + String(error)); }
 });
 
-function countOccurrences(haystack: string, needle: string): number {
-  if (needle.length === 0) {
-    return 0;
-  }
-  let count = 0;
-  let idx = haystack.indexOf(needle);
-  while (idx !== -1) {
-    count++;
-    idx = haystack.indexOf(needle, idx + needle.length);
-  }
-  return count;
-}
-
-/**
- * Replaces `oldStr` with `newStr` inside `src`. Tolerates newline differences (CRLF vs LF)
- * so that AI agents editing Windows or cross-platform files do not fail on line endings.
- */
-function adaptReplacement(
-  src: string,
-  oldStr: string,
-  newStr: string,
-  replaceAll?: boolean,
-): { success: true; next: string } | { success: false; error: string } {
-  // 1. Try exact match first
-  let count = countOccurrences(src, oldStr);
-  let effectiveOld = oldStr;
-  let effectiveNew = newStr;
-
-  if (count === 0) {
-    // 2. Try newline-normalized match (e.g. file is CRLF but LLM passed LF, or vice versa)
-    const isCrlf = src.includes("\r\n");
-    const targetOld = isCrlf ? oldStr.replace(/\r?\n/g, "\r\n") : oldStr.replace(/\r\n/g, "\n");
-    const targetNew = isCrlf ? newStr.replace(/\r?\n/g, "\r\n") : newStr.replace(/\r\n/g, "\n");
-    const normalizedCount = countOccurrences(src, targetOld);
-    if (normalizedCount > 0) {
-      count = normalizedCount;
-      effectiveOld = targetOld;
-      effectiveNew = targetNew;
-    }
-  }
-
-  if (count === 0) {
-    return {
-      success: false,
-      error: `old_string not found in file. Check line numbers or current content with 'read_file'.`,
-    };
-  }
-  if (count > 1 && !replaceAll) {
-    return {
-      success: false,
-      error: `old_string occurs ${count} times in file; pass replace_all: true or include more surrounding context to make it unique.`,
-    };
-  }
-
-  const next = replaceAll ? src.split(effectiveOld).join(effectiveNew) : src.replace(effectiveOld, () => effectiveNew);
-  return { success: true, next };
-}
-
 function formatHunksToDiff(hunks: Hunk[]): string {
   if (hunks.length === 0) {
     return "No diff hunks.";
@@ -362,77 +303,6 @@ function formatHunksToDiff(hunks: Hunk[]): string {
 // ==========================================
 // TOOLS
 // ==========================================
-
-registerTool(
-  "propose_changes",
-  {
-    title: "Propose multiple file changes",
-    description:
-      "Prefer for one or many file changes. Reads latest content, applies each file's edits sequentially, normalizes paths/EOL, and writes code to disk immediately so builds/tests see it. Keeps a baseline for human hunk review: accept keeps code, reject restores it. Exactly one of edits/content/delete per file. Each file's edits validate together; other files continue on error. Retry only failed entries. Returns bounded changed excerpts or error context; truncated excerpts are not exact replacement input.",
-    inputSchema: {
-      changes: z.array(z.object({
-        path: z.string().min(1),
-        edits: z.array(z.object({
-          old_string: z.string().min(1),
-          new_string: z.string(),
-          replace_all: z.boolean().optional(),
-        })).min(1).max(100).optional(),
-        content: z.string().optional(),
-        delete: z.literal(true).optional(),
-      }).strict().refine(change => [change.edits, change.content, change.delete].filter(value => value !== undefined).length === 1,
-        "Provide exactly one of edits, content, delete.")).min(1).max(100),
-      include_context: z.boolean().optional().describe("Return bounded changed excerpts (default true). Error context is always returned."),
-    },
-  },
-  async args => {
-    const { changes, include_context = true } = args as {
-      changes: Array<{ path: string; edits?: FileEdit[]; content?: string; delete?: true }>;
-      include_context?: boolean;
-    };
-    const results: Array<Record<string, unknown>> = [];
-    const seen = new Set<string>();
-    for (const change of changes) {
-      let path = change.path;
-      try {
-        const workspace = await resolveWorkspace(path);
-        const absolute = resolveInside(workspace, path);
-        if (!absolute) throw new Error("Path must identify a file inside the workspace.");
-        path = toPosix(nodePath.relative(workspace, absolute));
-        const key = process.platform === "win32" ? absolute.toLowerCase() : absolute;
-        if (seen.has(key)) throw new Error("Duplicate file entry. Combine sequential edits in one entry.");
-        seen.add(key);
-        const current = await callHub<{ exists: boolean; binary: boolean; content: string }>("/file/read", {
-          query: { workspace, path },
-        });
-        if (current.binary && !change.delete) throw new Error("Cannot edit or replace a binary file.");
-        if (!current.exists && (change.edits || change.delete)) throw new Error("File not found. Use content to create it.");
-        let content = change.content ?? "";
-        if (change.edits) {
-          const applied = applyFileEdits(current.content, change.edits);
-          if (!applied.success) {
-            results.push({ path, status: "error", ...applied.error });
-            continue;
-          }
-          content = applied.content;
-        }
-        if (!change.delete && current.exists && content === current.content) {
-          results.push({ path, status: "unchanged" });
-          continue;
-        }
-        const staged = await callHub<{ changeId: string; hunks: unknown[] }>("/changes/propose", {
-          method: "POST", body: { workspace, path, content, delete: change.delete },
-        });
-        results.push({ path, status: "staged_for_review", applied: true, changeId: staged.changeId, hunks: staged.hunks.length,
-          ...(include_context && !change.delete ? { context: changedContext(current.content, content) } : {}),
-        });
-      } catch (error) {
-        results.push({ path, status: "error", message: error instanceof Error ? error.message : String(error) });
-      }
-    }
-    const errors = results.filter(result => result.status === "error").length;
-    return ok({ status: errors ? (errors === results.length ? "error" : "partial_success") : "staged_for_review", results });
-  },
-);
 
 registerTool(
   "capture_baseline",
@@ -472,110 +342,6 @@ registerTool(
       method: "POST", body: { workspace },
     });
     return ok({ status: "staged_for_review", workspace, ...result });
-  },
-);
-
-registerTool(
-  "propose_edit",
-  {
-    title: "Propose edit",
-    description:
-      "Edit a file through Hub (old_string/new_string, CRLF/LF matching). Writes immediately so tests use new code; preserves the baseline for per-hunk review. Accept keeps the edit, reject restores old code. Prefer propose_changes to batch edits.",
-    inputSchema: {
-      path: z.string().describe("Workspace-relative path to the file."),
-      old_string: z.string().describe("Exact text to replace (must be unique unless replace_all)."),
-      new_string: z.string().describe("Replacement text."),
-      replace_all: z.boolean().optional().describe("Replace every occurrence."),
-    },
-  },
-  async (args) => {
-    const { path, old_string, new_string, replace_all } = args as {
-      path: string; old_string: string; new_string: string; replace_all?: boolean;
-    };
-    const workspace = await resolveWorkspace(path);
-    const current = await callHub<{ exists: boolean; content: string; binary: boolean }>("/file/read", {
-      query: { workspace, path },
-    });
-    if (current.binary) {
-      return fail(`cannot propose an edit to a binary file: ${path}`);
-    }
-    const src = current.exists ? current.content : "";
-    const replaced = adaptReplacement(src, old_string, new_string, replace_all);
-    if (!replaced.success) {
-      return fail(replaced.error);
-    }
-    const result = await callHub<{ changeId: string; hunks: unknown[] }>("/changes/propose", {
-      method: "POST",
-      body: { workspace, path, content: replaced.next },
-    });
-    return ok({
-      status: "staged_for_review",
-      applied: true,
-      changeId: result.changeId,
-      path,
-      hunks: result.hunks.length,
-      note:
-        "Written to disk, awaiting review. Run builds/tests on the new code. Accept keeps it; reject restores the baseline.",
-    });
-  },
-);
-
-registerTool(
-  "propose_write",
-  {
-    title: "Propose write",
-    description:
-      "Create or replace a file through Hub. Writes immediately for builds/tests and preserves the baseline for review. Accept keeps it; reject restores the old file or removes a newly created file.",
-    inputSchema: {
-      path: z.string().describe("Workspace-relative path."),
-      content: z.string().describe("Full new content of the file."),
-    },
-  },
-  async (args) => {
-    const { path, content } = args as { path: string; content: string };
-    const workspace = await resolveWorkspace(path);
-    const result = await callHub<{ changeId: string; hunks: unknown[] }>("/changes/propose", {
-      method: "POST",
-      body: { workspace, path, content },
-    });
-    return ok({
-      status: "staged_for_review",
-      applied: true,
-      changeId: result.changeId,
-      path,
-      hunks: result.hunks.length,
-      note:
-        "Written to disk, awaiting review. Run builds/tests on the new code. Accept keeps it; reject restores the baseline.",
-    });
-  },
-);
-
-registerTool(
-  "propose_delete",
-  {
-    title: "Propose delete",
-    description:
-      "Delete a file immediately through Hub, preserving its original content for review. Accept keeps it deleted; reject restores it.",
-    inputSchema: {
-      path: z.string().describe("Workspace-relative path to the file to delete."),
-    },
-  },
-  async (args) => {
-    const { path } = args as { path: string };
-    const workspace = await resolveWorkspace(path);
-    const result = await callHub<{ changeId: string; hunks: unknown[] }>("/changes/propose", {
-      method: "POST",
-      body: { workspace, path, delete: true },
-    });
-    return ok({
-      status: "staged_for_review",
-      applied: true,
-      changeId: result.changeId,
-      path,
-      hunks: result.hunks.length,
-      note:
-        "Deleted from disk, awaiting review. Accept keeps it deleted; reject restores the original file.",
-    });
   },
 );
 

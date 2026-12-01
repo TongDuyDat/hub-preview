@@ -130,7 +130,7 @@ test("all 11 serialized agent launches expose proposal/delete/feedback tools usi
     try {
       await client.connect(new StdioClientTransport({ command, args, stderr: "pipe" }));
       const names = (await client.listTools()).tools.map(tool => tool.name);
-      for (const tool of ["propose_changes", "propose_edit", "propose_write", "propose_delete", "get_review_updates"]) assert.ok(names.includes(tool), id + ": " + tool);
+      for (const tool of ["capture_baseline", "submit_review", "read_file", "get_review_updates"]) assert.ok(names.includes(tool), id + ": " + tool);
     } finally { await client.close(); }
   }
 });

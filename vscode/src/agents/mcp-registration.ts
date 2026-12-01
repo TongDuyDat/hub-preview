@@ -332,7 +332,7 @@ export async function registerAgent(
     const status = await updateConfigurationFile(agent.configPath, original => addMcpEntry(agent, original, platform,
       runtime ? { ...runtime, onCustom: () => { customMcp = true; } } : undefined), enabled);
     return { ...base, status: status === "changed" ? "registered" : status === "unchanged" ? "already-configured" : "disabled",
-      ...(customMcp ? { customMcp: true, message: "Custom, disabled or nonstandard Review Hub configuration kept. Verify it exposes propose_edit, propose_write, propose_delete and propose_changes; reconnect/update its server if tools are missing." } : {}) };
+      ...(customMcp ? { customMcp: true, message: "Custom, disabled or nonstandard Review Hub configuration kept. Verify it exposes capture_baseline, submit_review, read_file and get_review_updates; reconnect/update its server if tools are missing." } : {}) };
 
   } catch (error) {
     return { ...base, status: "error", message: error instanceof Error ? error.message : "Could not update agent configuration." };

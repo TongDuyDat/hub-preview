@@ -2,7 +2,6 @@
 export function reviewToolAllowed(client: "claude" | "omp", name: unknown, input: unknown): boolean {
   if (typeof name !== "string") return false;
   const actions = [
-    "propose_changes", "propose_edit", "propose_write", "propose_delete",
     "capture_baseline", "submit_review",
     "read_file", "list_changes", "get_change", "get_review_updates", "list_workspaces", "get_checkpoint",
   ];
@@ -86,7 +85,7 @@ export function captureNativeBaseline(
   return true;
 }
 
-export const REVIEW_REQUIRED_REASON = "Review Hub requires human review. Use native Edit/Write inside the workspace (captured automatically; call review-hub submit_review at the end of your turn) or review-hub propose_changes/propose_edit/propose_write/propose_delete, and read_file for staged content. Shell/Python/eval, out-of-workspace writes, delegated execution, other MCP tools and automatic Accept/Reject/checkpoints are blocked. If Hub is unavailable, stop and report it. Run builds/tests yourself in a terminal.";
+export const REVIEW_REQUIRED_REASON = "Review Hub requires human review. Use native Edit/Write inside the workspace (captured automatically; call review-hub submit_review at the end of your turn) and read_file for staged content. Shell/Python/eval, out-of-workspace writes, delegated execution, other MCP tools and automatic Accept/Reject/checkpoints are blocked. If Hub is unavailable, stop and report it. Run builds/tests yourself in a terminal.";
 
 export function ompReviewHook(): string {
   return "// review-hub:require-review v1\n" +
