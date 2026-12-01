@@ -210,7 +210,7 @@ interface TypedServer {
   sendLoggingMessage(params: { level: "info"; logger: string; data: unknown }): Promise<void>;
 }
 
-const server = new McpServer({ name: "review-hub", version: "0.3.7" }, { capabilities: { logging: {} }, instructions: REVIEW_HUB_WORKFLOW }) as unknown as TypedServer;
+const server = new McpServer({ name: "review-hub", version: "0.3.8" }, { capabilities: { logging: {} }, instructions: REVIEW_HUB_WORKFLOW }) as unknown as TypedServer;
 
 function ok(data: unknown): ToolResult {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };

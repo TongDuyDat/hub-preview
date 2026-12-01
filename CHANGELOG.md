@@ -1,9 +1,9 @@
 # Changelog
 
-## 0.3.7
+## 0.3.8
 
-- Add git-independent Copy-on-Write baseline capture (`capturePendingBaseline` / `POST /changes/capture`) and end-of-turn `submit_review` (`POST /changes/submit`) with automatic cleanup on resolve.
-- Reduce disk write amplification in `mcpOnly` mode: skip checkpoint rewrites, single-write `propose`, SQLite `synchronous=NORMAL`, and lightweight `UPDATE`-only hunk decisions on Accept/Reject.
+- Replace high-I/O `propose_*` MCP tools with git-independent Copy-on-Write baseline capture (`capture_baseline` / PreToolUse hooks) and end-of-turn `submit_review`, with automatic baseline cleanup on resolve.
+- Reduce disk write amplification in `mcpOnly` mode: skip checkpoint rewrites, SQLite `synchronous=NORMAL`, and lightweight `UPDATE`-only hunk decisions on Accept/Reject.
 
 ## 0.3.6
 
